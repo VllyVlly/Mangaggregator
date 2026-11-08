@@ -1,26 +1,41 @@
 import sqlite3
+from contextlib import contextmanager
+
+
+DATABASE_NAME = "manga_finder.db"
+
+
+@contextmanager
+def _connection():
+    """Open a database connection with foreign-key checks enabled."""
+    connection = sqlite3.connect(DATABASE_NAME)
+    connection.execute("PRAGMA foreign_keys = ON")
+    try:
+        with connection:
+            yield connection
+    finally:
+        connection.close()
+
 
 def init_database():
-    with sqlite3.connect("manga_finder.db") as connection:
-        connection.execute("PRAGMA foreign_keys = ON")
-
+    with _connection() as connection:
         connection.execute("""
             CREATE TABLE IF NOT EXISTS genres (
-                id INTEGER PRIMARY KEY,
+                genre_id INTEGER PRIMARY KEY,
                 name TEXT NOT NULL UNIQUE
             )
         """)
 
         connection.execute("""
             CREATE TABLE IF NOT EXISTS types (
-                id INTEGER PRIMARY KEY,
+                type_id INTEGER PRIMARY KEY,
                 name TEXT NOT NULL UNIQUE
             )
         """)
 
         connection.execute("""
             CREATE TABLE IF NOT EXISTS statuses (
-                id INTEGER PRIMARY KEY,
+                status_id INTEGER PRIMARY KEY,
                 name TEXT NOT NULL UNIQUE
             )
         """)
@@ -35,7 +50,7 @@ def init_database():
 
         connection.execute("""
             CREATE TABLE IF NOT EXISTS works (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                work_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 title TEXT NOT NULL,
                 description TEXT,
                 release_year INTEGER CHECK(release_year > 0),
@@ -43,8 +58,8 @@ def init_database():
                 status_id INTEGER NOT NULL,
                 type_id INTEGER NOT NULL,
 
-                FOREIGN KEY (status_id) REFERENCES statuses(id),
-                FOREIGN KEY (type_id) REFERENCES types(id)   
+                FOREIGN KEY (status_id) REFERENCES statuses(status_id),
+                FOREIGN KEY (type_id) REFERENCES types(type_id)
             )
         """)
 
@@ -55,26 +70,26 @@ def init_database():
 
                 PRIMARY KEY (work_id, genre_id),
 
-                FOREIGN KEY (work_id) REFERENCES works(id),
-                FOREIGN KEY (genre_id) REFERENCES genres(id) 
+                FOREIGN KEY (work_id) REFERENCES works(work_id),
+                FOREIGN KEY (genre_id) REFERENCES genres(genre_id)
             )
         """)
 
         connection.execute("""
             CREATE TABLE IF NOT EXISTS sources (
-                id INTEGER PRIMARY KEY,
+                source_id INTEGER PRIMARY KEY,
                 work_id INTEGER NOT NULL,
                 domain_id INTEGER NOT NULL,
                 page_url TEXT NOT NULL UNIQUE,
 
-                FOREIGN KEY (work_id) REFERENCES works(id),
+                FOREIGN KEY (work_id) REFERENCES works(work_id),
                 FOREIGN KEY (domain_id) REFERENCES domains(domain_id)
             )
         """)
 
         connection.execute("""
             CREATE TABLE IF NOT EXISTS domain_safety_reports (
-                id INTEGER PRIMARY KEY,
+                report_id INTEGER PRIMARY KEY,
                 domain_id INTEGER NOT NULL,
                 verdict TEXT NOT NULL
                     CHECK(verdict IN ('no_known_threats', 'suspicious', 'malicious', 'unknown')),
@@ -82,40 +97,44 @@ def init_database():
                 evidence TEXT,
 
                 FOREIGN KEY (domain_id) REFERENCES domains(domain_id)
-            ) 
+            )
         """)
 
 
 def add_genre(name):
-    with sqlite3.connect("manga_finder.db") as connection:
+    with _connection() as connection:
         connection.execute(
             "INSERT INTO genres (name) VALUES (?)",
             (name,)
         )
 
+
 def add_status(name):
-    with sqlite3.connect("manga_finder.db") as connection:
+    with _connection() as connection:
         connection.execute(
             "INSERT INTO statuses (name) VALUES (?)",
             (name,)
         )
 
+
 def add_types(name):
-    with sqlite3.connect("manga_finder.db") as connection:
+    with _connection() as connection:
         connection.execute(
             "INSERT INTO types (name) VALUES (?)",
             (name,)
         )
 
+
 def add_domain(name, url):
-    with sqlite3.connect("manga_finder.db") as connection:
+    with _connection() as connection:
         connection.execute(
             "INSERT INTO domains (domain_name, base_url) VALUES (?, ?)",
             (name, url)
         )
 
+
 def add_work(title, description, release_year, total_chapters, status_id, type_id):
-    with sqlite3.connect("manga_finder.db") as connection:
+    with _connection() as connection:
         cursor = connection.execute(
             """
             INSERT INTO works
@@ -128,7 +147,7 @@ def add_work(title, description, release_year, total_chapters, status_id, type_i
 
 
 def add_work_genre(work_id, genre_id):
-    with sqlite3.connect("manga_finder.db") as connection:
+    with _connection() as connection:
         connection.execute(
             """
             INSERT INTO work_genres (work_id, genre_id)
@@ -139,7 +158,7 @@ def add_work_genre(work_id, genre_id):
 
 
 def add_source(work_id, domain_id, page_url):
-    with sqlite3.connect("manga_finder.db") as connection:
+    with _connection() as connection:
         cursor = connection.execute(
             """
             INSERT INTO sources (work_id, domain_id, page_url)
@@ -151,7 +170,7 @@ def add_source(work_id, domain_id, page_url):
 
 
 def add_domain_safety_report(domain_id, verdict, evidence=None):
-    with sqlite3.connect("manga_finder.db") as connection:
+    with _connection() as connection:
         cursor = connection.execute(
             """
             INSERT INTO domain_safety_reports
@@ -161,3 +180,137 @@ def add_domain_safety_report(domain_id, verdict, evidence=None):
             (domain_id, verdict, evidence)
         )
         return cursor.lastrowid
+
+
+def delete_genre(genre_id):
+    with _connection() as connection:
+        connection.execute(
+            "DELETE FROM genres WHERE genre_id = ?",
+            (genre_id,)
+        )
+
+
+def delete_status(status_id):
+    with _connection() as connection:
+        connection.execute(
+            "DELETE FROM statuses WHERE status_id = ?",
+            (status_id,)
+        )
+
+
+def delete_type(type_id):
+    with _connection() as connection:
+        connection.execute(
+            "DELETE FROM types WHERE type_id = ?",
+            (type_id,)
+        )
+
+
+def delete_domain(domain_id):
+    with _connection() as connection:
+        connection.execute(
+            "DELETE FROM domains WHERE domain_id = ?",
+            (domain_id,)
+        )
+
+
+def delete_work(work_id):
+    with _connection() as connection:
+        connection.execute(
+            "DELETE FROM works WHERE work_id = ?",
+            (work_id,)
+        )
+
+
+def delete_work_genre(work_id, genre_id):
+    with _connection() as connection:
+        connection.execute(
+            """
+            DELETE FROM work_genres
+            WHERE work_id = ? AND genre_id = ?
+            """,
+            (work_id, genre_id)
+        )
+
+
+def delete_source(source_id):
+    with _connection() as connection:
+        connection.execute(
+            "DELETE FROM sources WHERE source_id = ?",
+            (source_id,)
+        )
+
+
+def delete_domain_safety_report(report_id):
+    with _connection() as connection:
+        connection.execute(
+            "DELETE FROM domain_safety_reports WHERE report_id = ?",
+            (report_id,)
+        )
+
+
+def get_work_by_id(work_id):
+    with _connection() as connection:
+        cursor = connection.execute("""
+            SELECT * FROM works
+            WHERE work_id = ?
+        """, (work_id,))
+        return cursor.fetchone()
+
+
+def get_work_by_title(title):
+    with _connection() as connection:
+        cursor = connection.execute("""
+            SELECT * FROM works
+            WHERE title LIKE ?
+        """, (f"%{title}%",))
+        return cursor.fetchall()
+
+
+def get_works_by_genre(genre):
+    with _connection() as connection:
+        cursor = connection.execute("""
+            SELECT w.*
+            FROM works AS w
+            JOIN work_genres AS wg ON w.work_id = wg.work_id
+            JOIN genres AS g ON wg.genre_id = g.genre_id
+            WHERE g.name = ?
+        """, (genre,))
+        return cursor.fetchall()
+
+
+def get_works_by_type(work_type):
+    with _connection() as connection:
+        cursor = connection.execute("""
+            SELECT w.*
+            FROM works AS w
+            JOIN types AS t ON w.type_id = t.type_id
+            WHERE t.name = ?
+        """, (work_type,))
+        return cursor.fetchall()
+
+
+def get_works_by_status(status):
+    with _connection() as connection:
+        cursor = connection.execute("""
+            SELECT w.*
+            FROM works AS w
+            JOIN statuses AS s ON w.status_id = s.status_id
+            WHERE s.name = ?
+        """, (status,))
+        return cursor.fetchall()
+
+
+def get_work_sources(work_id):
+    with _connection() as connection:
+        cursor = connection.execute("""
+            SELECT d.domain_name, d.base_url, s.page_url
+            FROM sources AS s
+            JOIN domains AS d ON s.domain_id = d.domain_id
+            WHERE s.work_id = ?
+        """, (work_id,))
+        return cursor.fetchall()
+
+
+# def search_works(title=None, genre=None, work_type=None, status=None):
+#     pass
