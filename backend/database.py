@@ -9,6 +9,7 @@ DATABASE_NAME = "manga_finder.db"
 def _connection():
     """Open a database connection with foreign-key checks enabled."""
     connection = sqlite3.connect(DATABASE_NAME)
+    connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
     try:
         with connection:
@@ -310,6 +311,10 @@ def get_work_sources(work_id):
             WHERE s.work_id = ?
         """, (work_id,))
         return cursor.fetchall()
+
+
+def get_work_genres(work_id):
+    pass
 
 
 # def search_works(title=None, genre=None, work_type=None, status=None):
