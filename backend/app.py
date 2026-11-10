@@ -4,7 +4,8 @@ from backend.database import (
     get_full_work_details,
     get_all_genres,
     get_all_statuses,
-    get_all_types
+    get_all_types,
+    PAGE_LIMIT
 )
 
 
@@ -18,17 +19,29 @@ def search_works():
     work_type = request.args.get("type")
     status = request.args.get("status")
 
+    try:
+        page_num = int(request.args.get("page_num", 1))
+        limit = int(request.args.get("limit", PAGE_LIMIT))
+    except ValueError:
+        return jsonify({
+            "error": "Page number and limit must be integers"
+        }), 400
+
+    if page_num < 1 or not 1 <= limit <= 100:
+        return jsonify({
+            "error": "Invalid page number or limit"
+        }), 400
+
     works = filter_works(
         title=title,
         genre=genre,
         work_type=work_type,
-        status=status
+        status=status,
+        page=page_num,
+        limit=limit
     )
 
-    return jsonify({
-        "count": len(works),
-        "results": works
-    })
+    return jsonify(works)
 
 
 @app.route("/api/works/<int:work_id>", methods=["GET"])

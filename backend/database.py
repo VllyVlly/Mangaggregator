@@ -3,6 +3,7 @@ from contextlib import contextmanager
 
 
 DATABASE_NAME = "manga_finder.db"
+PAGE_LIMIT = 20
 
 
 @contextmanager
@@ -329,7 +330,7 @@ def get_all_statuses():
 
         return [row["name"] for row in cursor.fetchall()]
 
-def filter_works(title=None, genre=None, work_type=None, status=None):
+def filter_works(title=None, genre=None, work_type=None, status=None, page=1, limit=PAGE_LIMIT):
     query = """
         SELECT DISTINCT w.*
         FROM works AS w
@@ -358,6 +359,30 @@ def filter_works(title=None, genre=None, work_type=None, status=None):
         query += " AND s.name = ?"
         params.append(status)
 
+    count_query = f"""
+        SELECT COUNT(*)
+        FROM ({query}) AS filtered_works
+    """
+    offset = (page - 1) * limit
+    query += " ORDER BY w.work_id ASC LIMIT ? OFFSET ?"
+
     with _connection() as connection:
-        cursor = connection.execute(query, params)
-        return [dict(row) for row in cursor.fetchall()]
+        # Get total number of matching entries
+        total = connection.execute(
+            count_query, params
+        ).fetchone()[0]
+
+        # Filter out according to page limit
+        cursor = connection.execute(
+            query, params + [limit, offset]
+        )
+
+        works = [dict(row) for row in cursor.fetchall()]
+
+    return {
+        "results": works,
+        "total": total,
+        "page": page,
+        "limit": limit,
+        "total_pages": (total + limit - 1) // limit
+    }
