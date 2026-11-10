@@ -253,53 +253,17 @@ def delete_domain_safety_report(report_id):
 def get_work_by_id(work_id):
     with _connection() as connection:
         cursor = connection.execute("""
-            SELECT * FROM works
-            WHERE work_id = ?
-        """, (work_id,))
-        return cursor.fetchone()
-
-
-def get_work_by_title(title):
-    with _connection() as connection:
-        cursor = connection.execute("""
-            SELECT * FROM works
-            WHERE title LIKE ?
-        """, (f"%{title}%",))
-        return cursor.fetchall()
-
-
-def get_works_by_genre(genre):
-    with _connection() as connection:
-        cursor = connection.execute("""
-            SELECT w.*
-            FROM works AS w
-            JOIN work_genres AS wg ON w.work_id = wg.work_id
-            JOIN genres AS g ON wg.genre_id = g.genre_id
-            WHERE g.name = ?
-        """, (genre,))
-        return cursor.fetchall()
-
-
-def get_works_by_type(work_type):
-    with _connection() as connection:
-        cursor = connection.execute("""
-            SELECT w.*
-            FROM works AS w
-            JOIN types AS t ON w.type_id = t.type_id
-            WHERE t.name = ?
-        """, (work_type,))
-        return cursor.fetchall()
-
-
-def get_works_by_status(status):
-    with _connection() as connection:
-        cursor = connection.execute("""
-            SELECT w.*
+            SELECT
+                w.*,
+                s.name AS status,
+                t.name AS type
             FROM works AS w
             JOIN statuses AS s ON w.status_id = s.status_id
-            WHERE s.name = ?
-        """, (status,))
-        return cursor.fetchall()
+            JOIN types AS t ON w.type_id = t.type_id
+            WHERE w.work_id = ?
+        """, (work_id,))
+
+        return cursor.fetchone()
 
 
 def get_work_sources(work_id):
@@ -314,8 +278,86 @@ def get_work_sources(work_id):
 
 
 def get_work_genres(work_id):
-    pass
+    with _connection() as connection:
+        cursor = connection.execute("""
+            SELECT g.name
+            FROM work_genres AS wg
+            JOIN genres AS g ON wg.genre_id = g.genre_id
+            WHERE wg.work_id = ?
+        """, (work_id,))
+
+        return [row["name"] for row in cursor.fetchall()]
 
 
-# def search_works(title=None, genre=None, work_type=None, status=None):
-#     pass
+def get_full_work_details(work_id):
+    work = get_work_by_id(work_id)
+
+    if work is None:
+        return None
+
+    details = dict(work)
+    details["genres"] = get_work_genres(work_id)
+    details["sources"] = get_work_sources(work_id)
+
+    return details
+
+
+def get_all_genres():
+    with _connection() as connection:
+        cursor = connection.execute("""
+            SELECT name FROM genres
+            ORDER BY name
+        """)
+
+        return [row["name"] for row in cursor.fetchall()]
+
+def get_all_types():
+    with _connection() as connection:
+        cursor = connection.execute("""
+            SELECT name FROM types
+            ORDER BY name
+        """)
+
+        return [row["name"] for row in cursor.fetchall()]
+
+def get_all_statuses():
+    with _connection() as connection:
+        cursor = connection.execute("""
+            SELECT name FROM statuses
+            ORDER BY name
+        """)
+
+        return [row["name"] for row in cursor.fetchall()]
+
+def filter_works(title=None, genre=None, work_type=None, status=None):
+    query = """
+        SELECT DISTINCT w.*
+        FROM works AS w
+        LEFT JOIN work_genres AS wg ON w.work_id = wg.work_id
+        LEFT JOIN genres AS g ON wg.genre_id = g.genre_id
+        LEFT JOIN types AS t ON w.type_id = t.type_id
+        LEFT JOIN statuses AS s ON w.status_id = s.status_id
+        WHERE 1=1
+    """
+
+    params = []
+
+    if title:
+        query += " AND w.title LIKE ?"
+        params.append(f"%{title}%")
+
+    if genre:
+        query += " AND g.name = ?"
+        params.append(genre)
+
+    if work_type:
+        query += " AND t.name = ?"
+        params.append(work_type)
+
+    if status:
+        query += " AND s.name = ?"
+        params.append(status)
+
+    with _connection() as connection:
+        cursor = connection.execute(query, params)
+        return [dict(row) for row in cursor.fetchall()]
