@@ -6,7 +6,10 @@ from dotenv import load_dotenv
 from bs4 import BeautifulSoup
 from google import genai
 from google.genai import types
-from urllib.parse import urlsplit, urlunsplit
+from backend.security import {
+    validate_url, 
+    normalize_url
+}
 
 load_dotenv()
 client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
@@ -30,59 +33,6 @@ def search_web(query, max_results=MAX_RESULTS):
         }
         for item in results
     ]
-
-
-def validate_url(url) -> bool:
-    if not isinstance(url, str) or not url.strip():
-        return False
-
-    try:
-        parsed = urlsplit(url.strip())
-
-        if parsed.scheme not in ("http", "https"):
-            return False
-
-        if not parsed.hostname:
-            return False
-
-        if parsed.username is not None or parsed.password is not None:
-            return False
-
-        if parsed.port not in (None, 80, 443):
-            return False
-
-        return True
-
-    except ValueError:
-        return False
-
-
-def normalize_url(url):
-    parsed = urlsplit(url.strip())
-
-    scheme = parsed.scheme.lower()
-    hostname = parsed.hostname.lower()
-
-    # Remove default ports
-    port = parsed.port
-
-    if (scheme == "http" and port == 80) or \
-       (scheme == "https" and port == 443):
-        port = None
-
-    # Rebuild network location
-    netloc = hostname
-
-    if port is not None:
-        netloc += f":{port}"
-
-    return urlunsplit((
-        scheme,
-        netloc,
-        parsed.path or "/",
-        parsed.query,
-        ""  # Remove fragment
-    ))
 
 
 def score_result(result, search_title):
@@ -302,14 +252,6 @@ def extract_metadata(html):
                     metadata[field] = content.strip()
                     break
 
-    # Check if need to run through LLM
-    if not is_metadata_complete(metadata=metadata):
-        llm_metadata = extract_metadata_llm(html)
-
-        for field, value in llm_metadata.items():
-            if metadata[field] is None or metadata[field] == "" or metadata[field] == []:
-                metadata[field] = value
-
     return metadata
 
 
@@ -465,8 +407,52 @@ def validate_metadata(metadata):
     }
 
 
+def extract_work_metadata(html):
+    metadata = extract_metadata(html)
 
+    # Check if need to run through LLM
+    if not is_metadata_complete(metadata=metadata):
+        try:
+            llm_metadata = extract_metadata_llm(html)
 
+            for field, value in llm_metadata.items():
+                if metadata[field] in (None, "", []):
+                    metadata[field] = value
+
+        except Exception as e:
+            print(f"LLM extraction failed: {e}")
+
+    validation = validate_metadata(metadata)
+
+    if not validation["is_valid"]:
+        for error in validation["errors"]:
+            print(f"Validation failed: {error}")
+
+        return None
+
+    return metadata
+
+    
+def discover_work(search_title):
+    search_results = search_web(search_title, MAX_RESULTS)
+
+    candidates = rank_results(search_results, search_title)
+
+    for candidate in candidates:
+        url = candidate["url"]
+        html = parse(url)
+
+        if html is None:
+            continue
+
+        metadata = extract_work_metadata(html)
+
+        if metadata is None:
+            continue
+
+    # TODO aggregate the manga details, add entries for each url and their security report
+    
+    
 
 
 
