@@ -1,4 +1,6 @@
 from urllib.parse import urlsplit, urlunsplit
+import socket
+import ipaddress
 
 def validate_url(url) -> bool:
     if not isinstance(url, str) or not url.strip():
@@ -39,7 +41,7 @@ def normalize_url(url):
         port = None
 
     # Rebuild network location
-    netloc = hostname
+    netloc = f"[{hostname}]" if ":" in hostname else hostname
 
     if port is not None:
         netloc += f":{port}"
@@ -51,3 +53,48 @@ def normalize_url(url):
         parsed.query,
         ""  # Remove fragment
     ))
+
+
+def resolve_hostname(hostname):
+    try:
+        addresses = socket.getaddrinfo(hostname, None)
+
+        return list(set(address[4][0] for address in addresses))
+
+    except socket.gaierror:
+        return []
+
+
+def validate_ip_address(ip):
+    try:
+        address = ipaddress.ip_address(ip)
+
+        return (
+            address.is_global
+            and not address.is_multicast
+            and not address.is_reserved
+            and not address.is_loopback
+            and not address.is_link_local
+            and not address.is_unspecified
+        )
+
+    except ValueError:
+        return False
+    
+
+def validate_destination(url):
+    if not validate_url(url):
+        return None
+
+    parsed = urlsplit(url.strip())
+    hostname = parsed.hostname
+
+    addresses = resolve_hostname(hostname)
+
+    if not addresses:
+        return None
+
+    if not all(validate_ip_address(ip) for ip in addresses):
+        return None
+
+    return addresses

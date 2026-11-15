@@ -1,21 +1,32 @@
-from ddgs import DDGS
 import requests
 import json
 import os
+import time
+import pycurl
+
+from ddgs import DDGS
 from dotenv import load_dotenv
 from bs4 import BeautifulSoup
 from google import genai
 from google.genai import types
-from backend.security import {
+from backend.security import (
     validate_url, 
-    normalize_url
-}
+    normalize_url,
+    validate_destination
+)
+from urllib.parse import urlsplit
 
 load_dotenv()
 client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
+
+# Globals
 MAX_RESULTS = 15
+MAX_DURATION = 30
 TOP_N = 5
 CURRENT_YEAR = 2026
+MAX_RESPONSE_SIZE = 5 * 1024 * 1024
+
+ALLOWED_CONTENT_TYPES = ["text/html", "application/xhtml+xml"]
 
 
 def search_web(query, max_results=MAX_RESULTS):
@@ -122,22 +133,124 @@ def rank_results(results, search_title):
     return ranked_results[:TOP_N]
 
 
+def init_curl(url, ip):
+    parsed = urlsplit(url)
+    hostname = parsed.hostname
+    port = parsed.port or (
+        443 if parsed.scheme == "https" else 80
+    )
+
+    curl = pycurl.Curl()
+
+    # Request configuration
+    curl.setopt(pycurl.URL, url)
+    curl.setopt(pycurl.USERAGENT, "Mozilla/5.0")
+    curl.setopt(pycurl.HTTPGET, 1)
+
+    # Timeout configuration
+    curl.setopt(pycurl.CONNECTTIMEOUT, 5)
+    curl.setopt(pycurl.TIMEOUT, MAX_DURATION)
+
+    # Protocol and redirect restrictions
+    curl.setopt(pycurl.PROTOCOLS,
+                pycurl.PROTO_HTTP | pycurl.PROTO_HTTPS)
+    curl.setopt(pycurl.FOLLOWLOCATION, 0)
+
+    # DNS rebinding protection
+    pinned_ip = f"[{ip}]" if ":" in ip else ip
+    curl.setopt(pycurl.RESOLVE,
+                [f"{hostname}:{port}:{pinned_ip}"])
+    curl.setopt(pycurl.PROXY, "")
+
+    # HTTPS security
+    curl.setopt(pycurl.SSL_VERIFYPEER, 1)
+    curl.setopt(pycurl.SSL_VERIFYHOST, 2)
+
+    return curl
+
+
 def parse(url):
+
+    addresses = validate_destination(url)
+
+    if not addresses:
+        print(f"Destination rejected: {url}")
+        return None
+
+    ip = addresses[0]
+    curl = None
+    content = bytearray()
+    content_type = ""
+    rejection_reason = None
+
+    def handle_header(header):
+        nonlocal content_type, rejection_reason
+
+        line = header.decode("iso-8859-1").strip()
+
+        if line.startswith("HTTP/"):
+            status_code = int(line.split()[1])
+            content_type = ""
+
+            if 300 <= status_code < 400:
+                rejection_reason = "Redirect rejected"
+                return 0
+
+            if status_code >= 400:
+                rejection_reason = f"HTTP error: {status_code}"
+                return 0
+
+        elif line.lower().startswith("content-type:"):
+            content_type = line.split(":", 1)[1]
+            content_type = content_type.split(";")[0].strip().lower()
+
+        return len(header)
+
+    def handle_chunk(chunk):
+        nonlocal rejection_reason
+
+        if content_type not in ALLOWED_CONTENT_TYPES:
+            rejection_reason = f"Unsupported content type: {content_type}"
+            return 0
+
+        if len(content) + len(chunk) > MAX_RESPONSE_SIZE:
+            rejection_reason = "Response limit exceeded"
+            return 0
+
+        content.extend(chunk)
+
+        return len(chunk)
+
     try:
-        res = requests.get(
-            url,
-            headers={"User-Agent": "Mozilla/5.0"},
-            timeout=(10, 45)
+        curl = init_curl(url, ip)
+
+        curl.setopt(pycurl.HEADERFUNCTION, handle_header)
+        curl.setopt(pycurl.WRITEFUNCTION, handle_chunk)
+
+        curl.perform()
+
+        if content_type not in ALLOWED_CONTENT_TYPES:
+            print(f"Unsupported content type: {content_type} - {url}")
+            return None
+
+        return content.decode(
+            "utf-8",
+            errors="replace"
         )
-        res.raise_for_status()
 
-        return res.text
+    except pycurl.error as e:
+        if rejection_reason:
+            print(f"{rejection_reason}: {url}")
 
-    except requests.exceptions.Timeout:
-        print(f"Timeout: {url}")
+        elif e.args[0] == pycurl.E_OPERATION_TIMEDOUT:
+            print(f"Timeout: {url}")
 
-    except requests.exceptions.RequestException as e:
-        print(f"Request failed: {url} - {e}")
+        else:
+            print(f"Request failed: {url} - {e}")
+
+    finally:
+        if curl is not None:
+            curl.close()
 
     return None
 
