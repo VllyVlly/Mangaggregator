@@ -1,6 +1,7 @@
 import sqlite3
+import json
 from contextlib import contextmanager
-
+from datetime import datetime, timezone
 
 DATABASE_NAME = "manga_finder.db"
 PAGE_LIMIT = 20
@@ -21,6 +22,8 @@ def _connection():
 
 def init_database():
     with _connection() as connection:
+
+        # TABLES
         connection.execute("""
             CREATE TABLE IF NOT EXISTS genres (
                 genre_id INTEGER PRIMARY KEY,
@@ -58,7 +61,7 @@ def init_database():
                 release_year INTEGER CHECK(release_year > 0),
                 total_chapters INTEGER CHECK(total_chapters >= 0),
                 status_id INTEGER NOT NULL,
-                type_id INTEGER NOT NULL,
+                type_id INTEGER,
 
                 FOREIGN KEY (status_id) REFERENCES statuses(status_id),
                 FOREIGN KEY (type_id) REFERENCES types(type_id)
@@ -72,8 +75,8 @@ def init_database():
 
                 PRIMARY KEY (work_id, genre_id),
 
-                FOREIGN KEY (work_id) REFERENCES works(work_id),
-                FOREIGN KEY (genre_id) REFERENCES genres(genre_id)
+                FOREIGN KEY (work_id) REFERENCES works(work_id) ON DELETE CASCADE,
+                FOREIGN KEY (genre_id) REFERENCES genres(genre_id) ON DELETE CASCADE
             )
         """)
 
@@ -84,7 +87,7 @@ def init_database():
                 domain_id INTEGER NOT NULL,
                 page_url TEXT NOT NULL UNIQUE,
 
-                FOREIGN KEY (work_id) REFERENCES works(work_id),
+                FOREIGN KEY (work_id) REFERENCES works(work_id) ON DELETE CASCADE,
                 FOREIGN KEY (domain_id) REFERENCES domains(domain_id)
             )
         """)
@@ -93,13 +96,94 @@ def init_database():
             CREATE TABLE IF NOT EXISTS domain_safety_reports (
                 report_id INTEGER PRIMARY KEY,
                 domain_id INTEGER NOT NULL,
-                verdict TEXT NOT NULL
-                    CHECK(verdict IN ('no_known_threats', 'suspicious', 'malicious', 'unknown')),
-                checked_at TEXT DEFAULT CURRENT_TIMESTAMP,
-                evidence TEXT,
 
-                FOREIGN KEY (domain_id) REFERENCES domains(domain_id)
+                verdict TEXT NOT NULL
+                    CHECK(verdict IN (
+                        'no_known_threats',
+                        'suspicious',
+                        'malicious',
+                        'unknown'
+                    )),
+
+                report_data TEXT,
+                checked_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                expires_at TEXT,
+
+                FOREIGN KEY (domain_id) REFERENCES domains(domain_id) ON DELETE CASCADE
             )
+        """)
+
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS url_safety_reports (
+                report_id INTEGER PRIMARY KEY,
+
+                url TEXT NOT NULL UNIQUE,
+
+                verdict TEXT NOT NULL
+                    CHECK(verdict IN (
+                        'no_known_threats',
+                        'suspicious',
+                        'malicious',
+                        'unknown'
+                    )),
+
+                report_data TEXT,
+
+                checked_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+                expires_at TEXT
+            )
+        """)
+
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS reputation_jobs (
+                job_id INTEGER PRIMARY KEY,
+
+                url TEXT NOT NULL,
+
+                operation TEXT NOT NULL
+                    CHECK(operation IN (
+                        'check_reports',
+                        'submit_url',
+                        'poll_analysis'
+                    )),
+
+                analysis_id TEXT,
+
+                status TEXT NOT NULL DEFAULT 'pending'
+                    CHECK(status IN (
+                        'pending',
+                        'processing',
+                        'completed',
+                        'failed'
+                    )),
+
+                attempts INTEGER NOT NULL DEFAULT 0
+                    CHECK(attempts >= 0),
+
+                next_retry_at TEXT,
+
+                last_error TEXT,
+
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+        # INDEXES
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_domain_reports_domain
+            ON domain_safety_reports(domain_id, checked_at)
+        """)
+
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_reputation_jobs_due
+            ON reputation_jobs(status, next_retry_at)
+        """)
+
+        connection.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_active_reputation_jobs
+            ON reputation_jobs(url)
+            WHERE status IN ('pending', 'processing')
         """)
 
 
@@ -312,6 +396,7 @@ def get_all_genres():
 
         return [row["name"] for row in cursor.fetchall()]
 
+
 def get_all_types():
     with _connection() as connection:
         cursor = connection.execute("""
@@ -321,6 +406,7 @@ def get_all_types():
 
         return [row["name"] for row in cursor.fetchall()]
 
+
 def get_all_statuses():
     with _connection() as connection:
         cursor = connection.execute("""
@@ -329,6 +415,68 @@ def get_all_statuses():
         """)
 
         return [row["name"] for row in cursor.fetchall()]
+
+
+def update_work(work_id, description=None, release_year=None, type_id=None, status_id=None, total_chapters=None):
+    
+    query = """
+        UPDATE works
+        SET
+            description = CASE
+                WHEN description IS NULL OR TRIM(description) = ''
+                THEN NULLIF(TRIM(?), '')
+                ELSE description
+            END,
+
+            release_year = COALESCE(release_year, ?),
+            type_id = COALESCE(type_id, ?),
+            status_id = COALESCE(?, status_id),
+            total_chapters = COALESCE(?, total_chapters)
+
+        WHERE work_id = ?;
+    """
+
+    with _connection() as connection:
+        cursor = connection.execute(query,
+            (
+                description,
+                release_year,
+                type_id,
+                status_id,
+                total_chapters,
+                work_id
+            )    
+        )
+
+    return cursor.rowcount == 1 
+
+
+def add_work_genres(work_id, genres):
+    with _connection() as connection:
+        # List of string
+        for genre in genres:
+            genre = genre.strip()
+
+            connection.execute(
+                "INSERT OR IGNORE INTO genres (name) VALUES (?)",
+                (genre,)
+            )
+
+            row = connection.execute(
+                "SELECT genre_id FROM genres WHERE name = ?",
+                (genre,)
+            ).fetchone()
+
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO work_genres (work_id, genre_id)
+                VALUES (?, ?)
+                """,
+                (work_id, row["genre_id"])
+            )
+
+    return
+
 
 def filter_works(title=None, genre=None, work_type=None, status=None, page=1, limit=PAGE_LIMIT):
     query = """
@@ -386,3 +534,23 @@ def filter_works(title=None, genre=None, work_type=None, status=None, page=1, li
         "limit": limit,
         "total_pages": (total + limit - 1) // limit
     }
+
+
+def utc_now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def serialize_report(report):
+    if report is None:
+        return None
+
+    return json.dumps(report)
+
+
+def deserialize_report(report):
+    if report is None:
+        return None
+
+    return json.loads(report)
+
+

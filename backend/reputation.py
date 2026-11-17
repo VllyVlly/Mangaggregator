@@ -1,0 +1,120 @@
+import base64
+import os
+import requests
+
+from urllib.parse import quote
+from dotenv import load_dotenv
+
+
+def init_virustotal():
+
+    load_dotenv()
+
+    api_key = os.getenv("VIRUSTOTAL_API_KEY")
+
+    if not api_key:
+        raise ValueError("VirusTotal API key is missing")
+
+    session = requests.Session()
+
+    session.headers.update({
+        "x-apikey": api_key,
+        "accept": "application/json"
+    })
+
+    return session
+
+
+def encode_url(url):
+
+    encoded = base64.urlsafe_b64encode(
+        url.encode("utf-8")
+    ).decode("utf-8")
+
+    return encoded.rstrip("=")
+
+
+def get_url_report(session, url):
+
+    url_id = encode_url(url)
+
+    endpoint = f"https://www.virustotal.com/api/v3/urls/{url_id}"
+
+    response = session.get(
+        endpoint,
+        timeout=15
+    )
+
+    return handle_api_response(response)
+
+
+def get_domain_report(session, domain):
+
+    domain = domain.strip().lower()
+
+    encoded_domain = quote(domain, safe="")
+
+    endpoint = f"https://www.virustotal.com/api/v3/domains/{encoded_domain}"
+
+    response = session.get(
+        endpoint,
+        timeout=15
+    )
+
+    return handle_api_response(response)
+
+
+def submit_url(session, url):
+
+    endpoint = "https://www.virustotal.com/api/v3/urls"
+
+    response = session.post(
+        endpoint,
+        data={"url": url},
+        timeout=15
+    )
+
+    result = handle_api_response(response)
+
+    return result["data"]["id"]
+
+
+def get_analysis(session, analysis_id):
+
+    endpoint = f"https://www.virustotal.com/api/v3/analyses/{analysis_id}"
+
+    response = session.get(
+        endpoint,
+        timeout=15
+    )
+
+    return handle_api_response(response)
+
+
+def handle_api_response(response):
+
+    if response.status_code == 404:
+        return None
+
+    if response.status_code == 401:
+        raise ValueError("VirusTotal API authentication failed")
+
+    if response.status_code == 403:
+        raise PermissionError("VirusTotal API access forbidden")
+
+    if response.status_code == 429:
+        raise RuntimeError("VirusTotal API rate limit exceeded")
+
+    try:
+        response.raise_for_status()
+
+    except requests.exceptions.HTTPError as e:
+        raise RuntimeError(
+            f"VirusTotal API request failed: {response.status_code}"
+        ) from e
+
+    try:
+        return response.json()
+
+    except requests.exceptions.JSONDecodeError as e:
+        raise ValueError("VirusTotal returned invalid JSON") from e
