@@ -4,6 +4,16 @@ import requests
 
 from urllib.parse import quote
 from dotenv import load_dotenv
+from datetime import datetime, timezone
+from urllib.parse import quote, urlsplit
+
+from backend.database import (
+    create_reputation_job,
+    get_domain_by_name,
+    get_domain_safety_report,
+    get_url_safety_report,
+)
+from backend.security import normalize_url, validate_url
 
 
 def init_virustotal():
@@ -118,3 +128,61 @@ def handle_api_response(response):
 
     except requests.exceptions.JSONDecodeError as e:
         raise ValueError("VirusTotal returned invalid JSON") from e
+
+
+def _report_is_fresh(report, now):
+    if report is None:
+        return False
+
+    expires_at = report.get("expires_at")
+    if not isinstance(expires_at, str) or not expires_at.strip():
+        return False
+
+    try:
+        expires_at = datetime.fromisoformat(
+            expires_at.replace("Z", "+00:00")
+        )
+    except ValueError:
+        return False
+
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+
+    return expires_at > now
+
+
+def check_url_reputation(url):
+    if not validate_url(url):
+        raise ValueError("url must be a valid HTTP or HTTPS URL")
+
+    url = normalize_url(url)
+    domain_name = urlsplit(url).hostname.lower()
+
+    url_report = get_url_safety_report(url)
+
+    domain = get_domain_by_name(domain_name)
+    domain_report = None
+
+    if domain is not None:
+        domain_report = get_domain_safety_report(domain["domain_id"])
+
+    now = datetime.now(timezone.utc)
+    url_is_fresh = _report_is_fresh(url_report, now)
+    domain_is_fresh = _report_is_fresh(domain_report, now)
+
+    job_id = None
+    if not url_is_fresh or not domain_is_fresh:
+        job_id = create_reputation_job(url)
+
+    return {
+        "url": url,
+        "domain": domain_name,
+        "status": (
+            "cached"
+            if url_is_fresh and domain_is_fresh
+            else "pending"
+        ),
+        "url_report": url_report if url_is_fresh else None,
+        "domain_report": domain_report if domain_is_fresh else None,
+        "job_id": job_id,
+    }

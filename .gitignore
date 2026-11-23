@@ -181,3 +181,5 @@ cython_debug/
 .cursorindexingignore
 
 .env
+AGENTS.md
+PLANS.md

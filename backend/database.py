@@ -1,11 +1,13 @@
 import sqlite3
 import json
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 DATABASE_NAME = "manga_finder.db"
 PAGE_LIMIT = 20
 
+
+# Database connection and schema
 
 @contextmanager
 def _connection():
@@ -161,6 +163,11 @@ def init_database():
                 attempts INTEGER NOT NULL DEFAULT 0
                     CHECK(attempts >= 0),
 
+                max_attempts INTEGER NOT NULL DEFAULT 5
+                    CHECK(max_attempts > 0),
+
+                processing_started_at TEXT,
+
                 next_retry_at TEXT,
 
                 last_error TEXT,
@@ -181,11 +188,18 @@ def init_database():
         """)
 
         connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_reputation_jobs_processing
+            ON reputation_jobs(status, processing_started_at)
+        """)
+
+        connection.execute("""
             CREATE UNIQUE INDEX IF NOT EXISTS idx_active_reputation_jobs
             ON reputation_jobs(url)
             WHERE status IN ('pending', 'processing')
         """)
 
+
+# Lookup and domain helpers
 
 def add_genre(name):
     name = name.strip()
@@ -250,6 +264,36 @@ def add_types(name):
         return row["type_id"]
 
 
+def get_all_genres():
+    with _connection() as connection:
+        cursor = connection.execute("""
+            SELECT name FROM genres
+            ORDER BY name
+        """)
+
+        return [row["name"] for row in cursor.fetchall()]
+
+
+def get_all_types():
+    with _connection() as connection:
+        cursor = connection.execute("""
+            SELECT name FROM types
+            ORDER BY name
+        """)
+
+        return [row["name"] for row in cursor.fetchall()]
+
+
+def get_all_statuses():
+    with _connection() as connection:
+        cursor = connection.execute("""
+            SELECT name FROM statuses
+            ORDER BY name
+        """)
+
+        return [row["name"] for row in cursor.fetchall()]
+
+
 def add_domain(name, url):
     name = name.strip().lower()
 
@@ -275,73 +319,32 @@ def add_domain(name, url):
         return row["domain_id"]
 
 
-def add_work(title, description, release_year, total_chapters, status_id, type_id):
+def get_domain_by_name(domain_name):
     with _connection() as connection:
-        cursor = connection.execute(
-            """
-            INSERT INTO works
-            (title, description, release_year, total_chapters, status_id, type_id)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (title, description, release_year, total_chapters, status_id, type_id)
-        )
-        return cursor.lastrowid
+        cursor = connection.execute("""
+            SELECT *
+            FROM domains
+            WHERE domain_name = ?
+        """, (domain_name,))
+
+        return cursor.fetchone()
 
 
-def add_work_genre(work_id, genre_id):
-    with _connection() as connection:
-        connection.execute(
-            """
-            INSERT INTO work_genres (work_id, genre_id)
-            VALUES (?, ?)
-            """,
-            (work_id, genre_id)
-        )
+def get_or_create_domain(domain_name, url=None):
 
+    domain_name = domain_name.strip().lower()
 
-def add_source(work_id, domain_id, page_url):
-    with _connection() as connection:
+    domain = get_domain_by_name(domain_name)
 
-        cursor = connection.execute(
-            """
-            INSERT INTO sources (work_id, domain_id, page_url)
-            VALUES (?, ?, ?)
-            ON CONFLICT(page_url) DO NOTHING
-            """,
-            (work_id, domain_id, page_url)
-        )
+    if domain is not None:
+        return domain
 
-        row = connection.execute(
-            """
-            SELECT source_id, work_id, domain_id
-            FROM sources
-            WHERE page_url = ?
-            """,
-            (page_url,)
-        ).fetchone()
+    if not url:
+        raise ValueError("URL is required for a new domain")
 
-        if row["work_id"] != work_id or row["domain_id"] != domain_id:
-            raise ValueError(
-                f"Source URL already belongs to another work or domain: {page_url}"
-            )
+    add_domain(domain_name, url)
 
-        return row["source_id"]
-
-
-def add_domain_safety_report(domain_id, verdict, report_data=None):
-    report_data = serialize_report(report_data)
-
-    with _connection() as connection:
-        cursor = connection.execute(
-            """
-            INSERT INTO domain_safety_reports
-            (domain_id, verdict, report_data)
-            VALUES (?, ?, ?)
-            """,
-            (domain_id, verdict, report_data)
-        )
-
-        return cursor.lastrowid
+    return get_domain_by_name(domain_name)
 
 
 def delete_genre(genre_id):
@@ -376,39 +379,149 @@ def delete_domain(domain_id):
         )
 
 
-def delete_work(work_id):
+# Work and source helpers
+
+def add_work(title, description, release_year, total_chapters, status_id, type_id):
     with _connection() as connection:
-        connection.execute(
-            "DELETE FROM works WHERE work_id = ?",
-            (work_id,)
+        cursor = connection.execute(
+            """
+            INSERT INTO works
+            (title, description, release_year, total_chapters, status_id, type_id)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (title, description, release_year, total_chapters, status_id, type_id)
+        )
+        return cursor.lastrowid
+
+
+def update_work(work_id, description=None, release_year=None, type_id=None, status_id=None, total_chapters=None):
+
+    query = """
+        UPDATE works
+        SET
+            description = CASE
+                WHEN description IS NULL OR TRIM(description) = ''
+                THEN NULLIF(TRIM(?), '')
+                ELSE description
+            END,
+
+            release_year = COALESCE(release_year, ?),
+            type_id = COALESCE(type_id, ?),
+            status_id = COALESCE(?, status_id),
+            total_chapters = COALESCE(?, total_chapters)
+
+        WHERE work_id = ?;
+    """
+
+    with _connection() as connection:
+        cursor = connection.execute(query,
+            (
+                description,
+                release_year,
+                type_id,
+                status_id,
+                total_chapters,
+                work_id
+            )
         )
 
+    return cursor.rowcount == 1
 
-def delete_work_genre(work_id, genre_id):
+
+def add_work_genre(work_id, genre_id):
     with _connection() as connection:
         connection.execute(
             """
-            DELETE FROM work_genres
-            WHERE work_id = ? AND genre_id = ?
+            INSERT INTO work_genres (work_id, genre_id)
+            VALUES (?, ?)
+            ON CONFLICT(work_id, genre_id) DO NOTHING
             """,
             (work_id, genre_id)
         )
 
 
-def delete_source(source_id):
+def add_work_genres(work_id, genres):
     with _connection() as connection:
-        connection.execute(
-            "DELETE FROM sources WHERE source_id = ?",
-            (source_id,)
-        )
+        # List of string
+        for genre in genres:
+            genre = genre.strip()
+
+            connection.execute(
+                "INSERT OR IGNORE INTO genres (name) VALUES (?)",
+                (genre,)
+            )
+
+            row = connection.execute(
+                "SELECT genre_id FROM genres WHERE name = ?",
+                (genre,)
+            ).fetchone()
+
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO work_genres (work_id, genre_id)
+                VALUES (?, ?)
+                """,
+                (work_id, row["genre_id"])
+            )
+
+    return
 
 
-def delete_domain_safety_report(report_id):
+def add_source(work_id, domain_id, page_url):
     with _connection() as connection:
-        connection.execute(
-            "DELETE FROM domain_safety_reports WHERE report_id = ?",
-            (report_id,)
+
+        cursor = connection.execute(
+            """
+            INSERT INTO sources (work_id, domain_id, page_url)
+            VALUES (?, ?, ?)
+            ON CONFLICT(page_url) DO NOTHING
+            """,
+            (work_id, domain_id, page_url)
         )
+
+        row = connection.execute(
+            """
+            SELECT source_id, work_id, domain_id
+            FROM sources
+            WHERE page_url = ?
+            """,
+            (page_url,)
+        ).fetchone()
+
+        if row["work_id"] != work_id or row["domain_id"] != domain_id:
+            raise ValueError(
+                f"Source URL already belongs to another work or domain: {page_url}"
+            )
+
+        return row["source_id"]
+
+
+def get_source_by_url(url):
+    with _connection() as connection:
+        cursor = connection.execute("""
+            SELECT *
+            FROM sources
+            WHERE page_url = ?
+        """, (url,))
+
+        return cursor.fetchone()
+
+
+def get_or_create_source(work_id, domain_id, page_url):
+
+    source = get_source_by_url(page_url)
+
+    # Source already exists
+    if source is not None:
+
+        # Check for conflicting associations
+        if source["work_id"] != work_id or source["domain_id"] != domain_id:
+            raise ValueError("Source URL already belongs to another work or domain")
+
+        return source["source_id"]
+
+    # Source doesn't exist, create it
+    return add_source(work_id, domain_id, page_url)
 
 
 def get_work_by_id(work_id):
@@ -420,7 +533,7 @@ def get_work_by_id(work_id):
                 t.name AS type
             FROM works AS w
             JOIN statuses AS s ON w.status_id = s.status_id
-            JOIN types AS t ON w.type_id = t.type_id
+            LEFT JOIN types AS t ON w.type_id = t.type_id
             WHERE w.work_id = ?
         """, (work_id,))
 
@@ -463,90 +576,49 @@ def get_full_work_details(work_id):
     return details
 
 
-def get_all_genres():
+def delete_work(work_id):
     with _connection() as connection:
-        cursor = connection.execute("""
-            SELECT name FROM genres
-            ORDER BY name
-        """)
-
-        return [row["name"] for row in cursor.fetchall()]
+        connection.execute(
+            "DELETE FROM works WHERE work_id = ?",
+            (work_id,)
+        )
 
 
-def get_all_types():
+def delete_work_genre(work_id, genre_id):
     with _connection() as connection:
-        cursor = connection.execute("""
-            SELECT name FROM types
-            ORDER BY name
-        """)
+        connection.execute(
+            """
+            DELETE FROM work_genres
+            WHERE work_id = ? AND genre_id = ?
+            """,
+            (work_id, genre_id)
+        )
 
-        return [row["name"] for row in cursor.fetchall()]
 
-
-def get_all_statuses():
+def delete_source(source_id):
     with _connection() as connection:
-        cursor = connection.execute("""
-            SELECT name FROM statuses
-            ORDER BY name
-        """)
-
-        return [row["name"] for row in cursor.fetchall()]
+        connection.execute(
+            "DELETE FROM sources WHERE source_id = ?",
+            (source_id,)
+        )
 
 
-def get_domain_by_name(domain_name):
+# Reputation report helpers
+
+def add_domain_safety_report(domain_id, verdict, report_data=None, expires_at=None):
+    report_data = serialize_report(report_data)
+
     with _connection() as connection:
-        cursor = connection.execute("""
-            SELECT *
-            FROM domains
-            WHERE domain_name = ?
-        """, (domain_name,))
+        cursor = connection.execute(
+            """
+            INSERT INTO domain_safety_reports
+            (domain_id, verdict, report_data, expires_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (domain_id, verdict, report_data, expires_at)
+        )
 
-        return cursor.fetchone()
-
-
-def get_or_create_domain(domain_name, url=None):
-
-    domain_name = domain_name.strip().lower()
-
-    domain = get_domain_by_name(domain_name)
-
-    if domain is not None:
-        return domain
-
-    if not url:
-        raise ValueError("URL is required for a new domain")
-
-    add_domain(domain_name, url)
-
-    return get_domain_by_name(domain_name)
-
-
-def get_source_by_url(url):
-    with _connection() as connection:
-        cursor = connection.execute("""
-            SELECT *
-            FROM sources
-            WHERE page_url = ?
-        """, (url,))
-
-        return cursor.fetchone()
-
-
-def get_or_create_source(work_id, domain_id, page_url):
-
-    source = get_source_by_url(page_url)
-
-    # Source already exists
-    if source is not None:
-
-        # Check for conflicting associations
-        if source["work_id"] != work_id or source["domain_id"] != domain_id:
-            raise ValueError("Source URL already belongs to another work or domain")
-
-        return source["source_id"]
-
-    # Source doesn't exist, create it
-    return add_source(work_id, domain_id, page_url)
+        return cursor.lastrowid
 
 
 def get_domain_safety_report(domain_id):
@@ -568,67 +640,6 @@ def get_domain_safety_report(domain_id):
         report["report_data"] = deserialize_report(report["report_data"])
 
         return report
-
-
-def update_work(work_id, description=None, release_year=None, type_id=None, status_id=None, total_chapters=None):
-    
-    query = """
-        UPDATE works
-        SET
-            description = CASE
-                WHEN description IS NULL OR TRIM(description) = ''
-                THEN NULLIF(TRIM(?), '')
-                ELSE description
-            END,
-
-            release_year = COALESCE(release_year, ?),
-            type_id = COALESCE(type_id, ?),
-            status_id = COALESCE(?, status_id),
-            total_chapters = COALESCE(?, total_chapters)
-
-        WHERE work_id = ?;
-    """
-
-    with _connection() as connection:
-        cursor = connection.execute(query,
-            (
-                description,
-                release_year,
-                type_id,
-                status_id,
-                total_chapters,
-                work_id
-            )    
-        )
-
-    return cursor.rowcount == 1 
-
-
-def add_work_genres(work_id, genres):
-    with _connection() as connection:
-        # List of string
-        for genre in genres:
-            genre = genre.strip()
-
-            connection.execute(
-                "INSERT OR IGNORE INTO genres (name) VALUES (?)",
-                (genre,)
-            )
-
-            row = connection.execute(
-                "SELECT genre_id FROM genres WHERE name = ?",
-                (genre,)
-            ).fetchone()
-
-            connection.execute(
-                """
-                INSERT OR IGNORE INTO work_genres (work_id, genre_id)
-                VALUES (?, ?)
-                """,
-                (work_id, row["genre_id"])
-            )
-
-    return
 
 
 def save_url_safety_report(url, verdict, report_data, expires_at):
@@ -679,24 +690,47 @@ def get_url_safety_report(url):
         return report
 
 
-def create_reputation_job(url, operation="check_reports"):
+def delete_domain_safety_report(report_id):
     with _connection() as connection:
-        connection.execute("""
-            INSERT INTO reputation_jobs (url, operation)
-            VALUES (?, ?)
-            ON CONFLICT DO NOTHING
-        """, (url, operation))
+        connection.execute(
+            "DELETE FROM domain_safety_reports WHERE report_id = ?",
+            (report_id,)
+        )
+
+
+# Reputation job helpers
+
+def create_reputation_job(url, operation="check_reports", max_attempts=5):
+    if (
+        isinstance(max_attempts, bool)
+        or not isinstance(max_attempts, int)
+        or max_attempts < 1
+    ):
+        raise ValueError("max_attempts must be a positive integer")
+
+    with _connection() as connection:
+        cursor = connection.execute("""
+            INSERT INTO reputation_jobs (url, operation, max_attempts)
+            VALUES (?, ?, ?)
+            ON CONFLICT(url)
+            WHERE status IN ('pending', 'processing')
+            DO NOTHING
+        """, (url, operation, max_attempts))
+
+        # A successful insert creates a new job, even if terminal jobs for
+        # this URL already exist.
+        if cursor.rowcount == 1:
+            return cursor.lastrowid
 
         row = connection.execute("""
             SELECT job_id
             FROM reputation_jobs
             WHERE url = ?
               AND status IN ('pending', 'processing')
-            ORDER BY job_id DESC
-            LIMIT 1
         """, (url,)).fetchone()
 
-        return row["job_id"]
+        # The insert was ignored because an active job already exists.
+        return row["job_id"] if row is not None else None
 
 
 def get_reputation_job(job_id):
@@ -744,6 +778,192 @@ def update_reputation_job(job_id, operation, analysis_id=None):
 
         return cursor.rowcount == 1
 
+
+def claim_reputation_job(job_id):
+    now = utc_now()
+
+    with _connection() as connection:
+        cursor = connection.execute("""
+            UPDATE reputation_jobs
+            SET
+                status = 'processing',
+                attempts = attempts + 1,
+                processing_started_at = ?,
+                next_retry_at = NULL
+            WHERE job_id = ?
+              AND status = 'pending'
+              AND attempts < max_attempts
+              AND (
+                  next_retry_at IS NULL
+                  OR next_retry_at <= ?
+              )
+        """, (now, job_id, now))
+
+        if cursor.rowcount != 1:
+            return None
+
+        row = connection.execute("""
+            SELECT *
+            FROM reputation_jobs
+            WHERE job_id = ?
+        """, (job_id,)).fetchone()
+
+        return dict(row)
+
+
+def schedule_analysis_poll(job_id, analysis_id, next_poll_at):
+    if not isinstance(analysis_id, str) or not analysis_id.strip():
+        raise ValueError("analysis_id must be a non-empty string")
+
+    if not isinstance(next_poll_at, str) or not next_poll_at.strip():
+        raise ValueError("next_poll_at must be a non-empty string")
+
+    try:
+        datetime.strptime(next_poll_at, "%Y-%m-%d %H:%M:%S")
+    except ValueError as exc:
+        raise ValueError(
+            "next_poll_at must use YYYY-MM-DD HH:MM:SS format"
+        ) from exc
+
+    with _connection() as connection:
+        cursor = connection.execute("""
+            UPDATE reputation_jobs
+            SET
+                operation = 'poll_analysis',
+                analysis_id = ?,
+                status = CASE
+                    WHEN attempts >= max_attempts THEN 'failed'
+                    ELSE 'pending'
+                END,
+                next_retry_at = CASE
+                    WHEN attempts >= max_attempts THEN NULL
+                    ELSE ?
+                END,
+                last_error = CASE
+                    WHEN attempts >= max_attempts
+                    THEN 'Maximum attempts reached before analysis completed'
+                    ELSE NULL
+                END,
+                processing_started_at = NULL
+            WHERE job_id = ?
+              AND status = 'processing'
+        """, (analysis_id.strip(), next_poll_at, job_id))
+
+        return cursor.rowcount == 1
+
+
+def recover_stale_reputation_jobs(processing_timeout_seconds=300):
+    if (
+        isinstance(processing_timeout_seconds, bool)
+        or not isinstance(processing_timeout_seconds, int)
+        or processing_timeout_seconds < 1
+    ):
+        raise ValueError("processing_timeout_seconds must be a positive integer")
+
+    now = datetime.now(timezone.utc)
+    cutoff = (now - timedelta(seconds=processing_timeout_seconds)).strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
+    now = now.strftime("%Y-%m-%d %H:%M:%S")
+
+    with _connection() as connection:
+        cursor = connection.execute("""
+            UPDATE reputation_jobs
+            SET
+                status = CASE
+                    WHEN attempts >= max_attempts THEN 'failed'
+                    ELSE 'pending'
+                END,
+                last_error = CASE
+                    WHEN attempts >= max_attempts
+                    THEN 'Processing timed out; maximum attempts reached'
+                    ELSE 'Processing timed out; retry scheduled'
+                END,
+                next_retry_at = CASE
+                    WHEN attempts >= max_attempts THEN NULL
+                    ELSE ?
+                END,
+                processing_started_at = NULL
+            WHERE status = 'processing'
+              AND processing_started_at IS NOT NULL
+              AND processing_started_at <= ?
+        """, (now, cutoff))
+
+        return cursor.rowcount
+
+
+def schedule_retry(job_id, error, next_retry_at):
+    if not isinstance(error, str) or not error.strip():
+        raise ValueError("error must be a non-empty string")
+
+    if not isinstance(next_retry_at, str) or not next_retry_at.strip():
+        raise ValueError("next_retry_at must be a non-empty string")
+
+    # Keep timestamps compatible with utc_now() and get_pending_jobs().
+    try:
+        datetime.strptime(next_retry_at, "%Y-%m-%d %H:%M:%S")
+    except ValueError as exc:
+        raise ValueError(
+            "next_retry_at must use YYYY-MM-DD HH:MM:SS format"
+        ) from exc
+
+    with _connection() as connection:
+        cursor = connection.execute("""
+            UPDATE reputation_jobs
+            SET
+                status = CASE
+                    WHEN attempts >= max_attempts THEN 'failed'
+                    ELSE 'pending'
+                END,
+                last_error = ?,
+                next_retry_at = CASE
+                    WHEN attempts >= max_attempts THEN NULL
+                    ELSE ?
+                END,
+                processing_started_at = NULL
+            WHERE job_id = ?
+              AND status = 'processing'
+        """, (error.strip(), next_retry_at, job_id))
+
+        return cursor.rowcount == 1
+
+
+def complete_reputation_job(job_id):
+    with _connection() as connection:
+        cursor = connection.execute("""
+            UPDATE reputation_jobs
+            SET
+                status = 'completed',
+                last_error = NULL,
+                next_retry_at = NULL,
+                processing_started_at = NULL
+            WHERE job_id = ?
+              AND status = 'processing'
+        """, (job_id,))
+
+        return cursor.rowcount == 1
+
+
+def fail_reputation_job(job_id, error):
+    if not isinstance(error, str) or not error.strip():
+        raise ValueError("error must be a non-empty string")
+
+    with _connection() as connection:
+        cursor = connection.execute("""
+            UPDATE reputation_jobs
+            SET
+                status = 'failed',
+                last_error = ?,
+                next_retry_at = NULL,
+                processing_started_at = NULL
+            WHERE job_id = ?
+              AND status = 'processing'
+        """, (error.strip(), job_id))
+
+        return cursor.rowcount == 1
+
+
+# Work search and serialization helpers
 
 def filter_works(title=None, genre=None, work_type=None, status=None, page=1, limit=PAGE_LIMIT):
     query = """
@@ -819,5 +1039,3 @@ def deserialize_report(report):
         return None
 
     return json.loads(report)
-
-
