@@ -1,5 +1,6 @@
 import sqlite3
 import json
+import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
@@ -192,6 +193,22 @@ def init_database():
             )
         """)
 
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS discovery_jobs (
+                job_id TEXT PRIMARY KEY,
+                search_title TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending'
+                    CHECK(status IN ('pending', 'processing', 'completed', 'failed')),
+                attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0),
+                max_attempts INTEGER NOT NULL DEFAULT 3 CHECK(max_attempts > 0),
+                result_data TEXT,
+                last_error TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                processing_started_at TEXT,
+                completed_at TEXT
+            )
+        """)
+
         # INDEXES
         connection.execute("""
             CREATE INDEX IF NOT EXISTS idx_domain_reports_domain
@@ -206,6 +223,16 @@ def init_database():
         connection.execute("""
             CREATE INDEX IF NOT EXISTS idx_reputation_jobs_processing
             ON reputation_jobs(status, processing_started_at)
+        """)
+
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_discovery_jobs_pending
+            ON discovery_jobs(status, created_at)
+        """)
+
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_discovery_jobs_processing
+            ON discovery_jobs(status, processing_started_at)
         """)
 
         connection.execute("""
@@ -775,6 +802,145 @@ def delete_domain_safety_report(report_id):
             "DELETE FROM domain_safety_reports WHERE report_id = ?",
             (report_id,)
         )
+
+
+# Discovery job helpers
+
+def create_discovery_job(search_title):
+    if not isinstance(search_title, str) or not search_title.strip():
+        raise ValueError("search_title must be a non-empty string")
+
+    job_id = uuid.uuid4().hex
+    with _connection() as connection:
+        connection.execute(
+            "INSERT INTO discovery_jobs (job_id, search_title) VALUES (?, ?)",
+            (job_id, search_title.strip()),
+        )
+
+    return job_id
+
+
+def get_discovery_job(job_id):
+    with _connection() as connection:
+        row = connection.execute(
+            "SELECT * FROM discovery_jobs WHERE job_id = ?",
+            (job_id,),
+        ).fetchone()
+
+    if row is None:
+        return None
+
+    job = dict(row)
+    job["results"] = deserialize_report(job.pop("result_data"))
+    return job
+
+
+def get_pending_discovery_jobs(limit=5):
+    with _connection() as connection:
+        rows = connection.execute(
+            """
+            SELECT job_id
+            FROM discovery_jobs
+            WHERE status = 'pending'
+            ORDER BY created_at, job_id
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+
+    return [row["job_id"] for row in rows]
+
+
+def claim_discovery_job(job_id):
+    now = utc_now()
+    with _connection() as connection:
+        cursor = connection.execute(
+            """
+            UPDATE discovery_jobs
+            SET status = 'processing', processing_started_at = ?,
+                attempts = attempts + 1
+            WHERE job_id = ? AND status = 'pending'
+              AND attempts < max_attempts
+            """,
+            (now, job_id),
+        )
+        if cursor.rowcount != 1:
+            return None
+
+        row = connection.execute(
+            "SELECT * FROM discovery_jobs WHERE job_id = ?",
+            (job_id,),
+        ).fetchone()
+        return dict(row)
+
+
+def complete_discovery_job(job_id, results):
+    with _connection() as connection:
+        cursor = connection.execute(
+            """
+            UPDATE discovery_jobs
+            SET status = 'completed', result_data = ?, last_error = NULL,
+                processing_started_at = NULL, completed_at = ?
+            WHERE job_id = ? AND status = 'processing'
+            """,
+            (serialize_report(results), utc_now(), job_id),
+        )
+        return cursor.rowcount == 1
+
+
+def fail_discovery_job(job_id, error):
+    if not isinstance(error, str) or not error.strip():
+        raise ValueError("error must be a non-empty string")
+
+    with _connection() as connection:
+        cursor = connection.execute(
+            """
+            UPDATE discovery_jobs
+            SET status = 'failed', last_error = ?, processing_started_at = NULL,
+                completed_at = ?
+            WHERE job_id = ? AND status = 'processing'
+            """,
+            (error.strip()[:1000], utc_now(), job_id),
+        )
+        return cursor.rowcount == 1
+
+
+def recover_stale_discovery_jobs(processing_timeout_seconds=900):
+    if (
+        isinstance(processing_timeout_seconds, bool)
+        or not isinstance(processing_timeout_seconds, int)
+        or processing_timeout_seconds < 1
+    ):
+        raise ValueError("processing_timeout_seconds must be a positive integer")
+
+    cutoff = (
+        datetime.now(timezone.utc) - timedelta(seconds=processing_timeout_seconds)
+    ).strftime("%Y-%m-%d %H:%M:%S")
+
+    with _connection() as connection:
+        cursor = connection.execute(
+            """
+            UPDATE discovery_jobs
+            SET status = CASE
+                    WHEN attempts >= max_attempts THEN 'failed'
+                    ELSE 'pending'
+                END,
+                processing_started_at = NULL,
+                completed_at = CASE
+                    WHEN attempts >= max_attempts THEN ?
+                    ELSE completed_at
+                END,
+                last_error = CASE
+                    WHEN attempts >= max_attempts
+                    THEN 'Discovery worker stopped repeatedly'
+                    ELSE 'Previous discovery worker stopped unexpectedly'
+                END
+            WHERE status = 'processing'
+              AND processing_started_at <= ?
+            """,
+            (utc_now(), cutoff),
+        )
+        return cursor.rowcount
 
 
 # Reputation job helpers
