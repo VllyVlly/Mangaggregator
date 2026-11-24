@@ -2,7 +2,6 @@ import base64
 import os
 import requests
 
-from urllib.parse import quote
 from dotenv import load_dotenv
 from datetime import datetime, timezone
 from urllib.parse import quote, urlsplit
@@ -14,6 +13,12 @@ from backend.database import (
     get_url_safety_report,
 )
 from backend.security import normalize_url, validate_url
+
+
+class RetryableVirusTotalError(RuntimeError):
+    def __init__(self, message, retry_after=None):
+        super().__init__(message)
+        self.retry_after = retry_after
 
 
 def init_virustotal():
@@ -113,12 +118,40 @@ def handle_api_response(response):
         raise PermissionError("VirusTotal API access forbidden")
 
     if response.status_code == 429:
-        raise RuntimeError("VirusTotal API rate limit exceeded")
+        raise RetryableVirusTotalError(
+            "VirusTotal API rate limit exceeded",
+            response.headers.get("Retry-After")
+        )
 
     try:
         response.raise_for_status()
 
     except requests.exceptions.HTTPError as e:
+        try:
+            response_data = response.json()
+        except (AttributeError, requests.exceptions.JSONDecodeError):
+            response_data = {}
+
+        error_data = (
+            response_data.get("error", {})
+            if isinstance(response_data, dict)
+            else {}
+        )
+        if not isinstance(error_data, dict):
+            error_data = {}
+
+        if error_data.get("code") == "NotAvailableYet":
+            raise RetryableVirusTotalError(
+                "VirusTotal report is not available yet",
+                response.headers.get("Retry-After")
+            ) from e
+
+        if response.status_code in (408, 425) or response.status_code >= 500:
+            raise RetryableVirusTotalError(
+                f"VirusTotal API request failed: {response.status_code}",
+                response.headers.get("Retry-After")
+            ) from e
+
         raise RuntimeError(
             f"VirusTotal API request failed: {response.status_code}"
         ) from e
@@ -127,7 +160,9 @@ def handle_api_response(response):
         return response.json()
 
     except requests.exceptions.JSONDecodeError as e:
-        raise ValueError("VirusTotal returned invalid JSON") from e
+        raise RetryableVirusTotalError(
+            "VirusTotal returned invalid JSON"
+        ) from e
 
 
 def _report_is_fresh(report, now):

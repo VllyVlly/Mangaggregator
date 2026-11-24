@@ -5,6 +5,8 @@ from backend.database import (
     get_all_genres,
     get_all_statuses,
     get_all_types,
+    get_work_by_id,
+    get_work_sources,
     PAGE_LIMIT
 )
 
@@ -51,7 +53,19 @@ def work_details(work_id):
         return jsonify({
             "error": "Work not found"
         }), 404
+    result["sources"] = [dict(source) for source in result["sources"]]
     return jsonify(result)
+
+
+@app.route("/api/works/<int:work_id>/sources", methods=["GET"])
+def work_sources(work_id):
+    if get_work_by_id(work_id) is None:
+        return jsonify({
+            "error": "Work not found"
+        }), 404
+
+    sources = get_work_sources(work_id)
+    return jsonify([dict(source) for source in sources])
 
 
 @app.route("/api/genres", methods=["GET"])

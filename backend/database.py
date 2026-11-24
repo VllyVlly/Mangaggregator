@@ -59,6 +59,7 @@ def init_database():
             CREATE TABLE IF NOT EXISTS works (
                 work_id INTEGER PRIMARY KEY AUTOINCREMENT,
                 title TEXT NOT NULL,
+                authors TEXT NOT NULL DEFAULT '[]',
                 description TEXT,
                 release_year INTEGER CHECK(release_year > 0),
                 total_chapters INTEGER CHECK(total_chapters >= 0),
@@ -69,6 +70,15 @@ def init_database():
                 FOREIGN KEY (type_id) REFERENCES types(type_id)
             )
         """)
+
+        work_columns = {
+            row["name"]
+            for row in connection.execute("PRAGMA table_info(works)")
+        }
+        if "authors" not in work_columns:
+            connection.execute(
+                "ALTER TABLE works ADD COLUMN authors TEXT NOT NULL DEFAULT '[]'"
+            )
 
         connection.execute("""
             CREATE TABLE IF NOT EXISTS work_genres (
@@ -165,6 +175,12 @@ def init_database():
 
                 max_attempts INTEGER NOT NULL DEFAULT 5
                     CHECK(max_attempts > 0),
+
+                poll_attempts INTEGER NOT NULL DEFAULT 0
+                    CHECK(poll_attempts >= 0),
+
+                max_poll_attempts INTEGER NOT NULL DEFAULT 10
+                    CHECK(max_poll_attempts > 0),
 
                 processing_started_at TEXT,
 
@@ -381,20 +397,71 @@ def delete_domain(domain_id):
 
 # Work and source helpers
 
-def add_work(title, description, release_year, total_chapters, status_id, type_id):
+def add_work(
+    title,
+    description,
+    release_year,
+    total_chapters,
+    status_id,
+    type_id,
+    authors=None,
+):
     with _connection() as connection:
         cursor = connection.execute(
             """
             INSERT INTO works
-            (title, description, release_year, total_chapters, status_id, type_id)
-            VALUES (?, ?, ?, ?, ?, ?)
+            (title, authors, description, release_year, total_chapters, status_id, type_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (title, description, release_year, total_chapters, status_id, type_id)
+            (
+                title,
+                serialize_report(authors or []),
+                description,
+                release_year,
+                total_chapters,
+                status_id,
+                type_id,
+            ),
         )
         return cursor.lastrowid
 
 
-def update_work(work_id, description=None, release_year=None, type_id=None, status_id=None, total_chapters=None):
+def get_work_by_title_and_authors(title, authors):
+    normalized_authors = sorted({author.strip().casefold() for author in authors})
+
+    with _connection() as connection:
+        rows = connection.execute(
+            """
+            SELECT *
+            FROM works
+            WHERE title = ? COLLATE NOCASE
+            ORDER BY work_id
+            """,
+            (title.strip(),),
+        ).fetchall()
+
+        for row in rows:
+            work = dict(row)
+            stored_authors = deserialize_report(work["authors"]) or []
+            work["authors"] = stored_authors
+            stored_authors = sorted(
+                {author.strip().casefold() for author in stored_authors}
+            )
+            if stored_authors == normalized_authors:
+                return work
+
+    return None
+
+
+def update_work(
+    work_id,
+    description=None,
+    release_year=None,
+    type_id=None,
+    status_id=None,
+    total_chapters=None,
+    authors=None,
+):
 
     query = """
         UPDATE works
@@ -408,7 +475,11 @@ def update_work(work_id, description=None, release_year=None, type_id=None, stat
             release_year = COALESCE(release_year, ?),
             type_id = COALESCE(type_id, ?),
             status_id = COALESCE(?, status_id),
-            total_chapters = COALESCE(?, total_chapters)
+            total_chapters = COALESCE(?, total_chapters),
+            authors = CASE
+                WHEN authors IS NULL OR authors = '[]' THEN COALESCE(?, authors)
+                ELSE authors
+            END
 
         WHERE work_id = ?;
     """
@@ -421,6 +492,7 @@ def update_work(work_id, description=None, release_year=None, type_id=None, stat
                 type_id,
                 status_id,
                 total_chapters,
+                serialize_report(authors) if authors else None,
                 work_id
             )
         )
@@ -537,7 +609,13 @@ def get_work_by_id(work_id):
             WHERE w.work_id = ?
         """, (work_id,))
 
-        return cursor.fetchone()
+        row = cursor.fetchone()
+        if row is None:
+            return None
+
+        work = dict(row)
+        work["authors"] = deserialize_report(work["authors"]) or []
+        return work
 
 
 def get_work_sources(work_id):
@@ -547,6 +625,7 @@ def get_work_sources(work_id):
             FROM sources AS s
             JOIN domains AS d ON s.domain_id = d.domain_id
             WHERE s.work_id = ?
+            ORDER BY d.domain_name, s.page_url
         """, (work_id,))
         return cursor.fetchall()
 
@@ -700,7 +779,12 @@ def delete_domain_safety_report(report_id):
 
 # Reputation job helpers
 
-def create_reputation_job(url, operation="check_reports", max_attempts=5):
+def create_reputation_job(
+    url,
+    operation="check_reports",
+    max_attempts=5,
+    max_poll_attempts=10,
+):
     if (
         isinstance(max_attempts, bool)
         or not isinstance(max_attempts, int)
@@ -708,14 +792,22 @@ def create_reputation_job(url, operation="check_reports", max_attempts=5):
     ):
         raise ValueError("max_attempts must be a positive integer")
 
+    if (
+        isinstance(max_poll_attempts, bool)
+        or not isinstance(max_poll_attempts, int)
+        or max_poll_attempts < 1
+    ):
+        raise ValueError("max_poll_attempts must be a positive integer")
+
     with _connection() as connection:
         cursor = connection.execute("""
-            INSERT INTO reputation_jobs (url, operation, max_attempts)
-            VALUES (?, ?, ?)
+            INSERT INTO reputation_jobs
+                (url, operation, max_attempts, max_poll_attempts)
+            VALUES (?, ?, ?, ?)
             ON CONFLICT(url)
             WHERE status IN ('pending', 'processing')
             DO NOTHING
-        """, (url, operation, max_attempts))
+        """, (url, operation, max_attempts, max_poll_attempts))
 
         # A successful insert creates a new job, even if terminal jobs for
         # this URL already exist.
@@ -787,12 +879,19 @@ def claim_reputation_job(job_id):
             UPDATE reputation_jobs
             SET
                 status = 'processing',
-                attempts = attempts + 1,
+                poll_attempts = poll_attempts + CASE
+                    WHEN operation = 'poll_analysis' THEN 1
+                    ELSE 0
+                END,
                 processing_started_at = ?,
                 next_retry_at = NULL
             WHERE job_id = ?
               AND status = 'pending'
               AND attempts < max_attempts
+              AND (
+                  operation != 'poll_analysis'
+                  OR poll_attempts < max_poll_attempts
+              )
               AND (
                   next_retry_at IS NULL
                   OR next_retry_at <= ?
@@ -832,16 +931,16 @@ def schedule_analysis_poll(job_id, analysis_id, next_poll_at):
                 operation = 'poll_analysis',
                 analysis_id = ?,
                 status = CASE
-                    WHEN attempts >= max_attempts THEN 'failed'
+                    WHEN poll_attempts >= max_poll_attempts THEN 'failed'
                     ELSE 'pending'
                 END,
                 next_retry_at = CASE
-                    WHEN attempts >= max_attempts THEN NULL
+                    WHEN poll_attempts >= max_poll_attempts THEN NULL
                     ELSE ?
                 END,
                 last_error = CASE
-                    WHEN attempts >= max_attempts
-                    THEN 'Maximum attempts reached before analysis completed'
+                    WHEN poll_attempts >= max_poll_attempts
+                    THEN 'Maximum analysis polls reached before completion'
                     ELSE NULL
                 END,
                 processing_started_at = NULL
@@ -870,17 +969,29 @@ def recover_stale_reputation_jobs(processing_timeout_seconds=300):
         cursor = connection.execute("""
             UPDATE reputation_jobs
             SET
+                attempts = attempts + 1,
                 status = CASE
-                    WHEN attempts >= max_attempts THEN 'failed'
+                    WHEN attempts + 1 >= max_attempts
+                      OR (
+                          operation = 'poll_analysis'
+                          AND poll_attempts >= max_poll_attempts
+                      ) THEN 'failed'
                     ELSE 'pending'
                 END,
                 last_error = CASE
-                    WHEN attempts >= max_attempts
+                    WHEN attempts + 1 >= max_attempts
                     THEN 'Processing timed out; maximum attempts reached'
+                    WHEN operation = 'poll_analysis'
+                      AND poll_attempts >= max_poll_attempts
+                    THEN 'Maximum analysis polls reached before completion'
                     ELSE 'Processing timed out; retry scheduled'
                 END,
                 next_retry_at = CASE
-                    WHEN attempts >= max_attempts THEN NULL
+                    WHEN attempts + 1 >= max_attempts
+                      OR (
+                          operation = 'poll_analysis'
+                          AND poll_attempts >= max_poll_attempts
+                      ) THEN NULL
                     ELSE ?
                 END,
                 processing_started_at = NULL
@@ -911,13 +1022,14 @@ def schedule_retry(job_id, error, next_retry_at):
         cursor = connection.execute("""
             UPDATE reputation_jobs
             SET
+                attempts = attempts + 1,
                 status = CASE
-                    WHEN attempts >= max_attempts THEN 'failed'
+                    WHEN attempts + 1 >= max_attempts THEN 'failed'
                     ELSE 'pending'
                 END,
                 last_error = ?,
                 next_retry_at = CASE
-                    WHEN attempts >= max_attempts THEN NULL
+                    WHEN attempts + 1 >= max_attempts THEN NULL
                     ELSE ?
                 END,
                 processing_started_at = NULL
@@ -1013,6 +1125,8 @@ def filter_works(title=None, genre=None, work_type=None, status=None, page=1, li
         )
 
         works = [dict(row) for row in cursor.fetchall()]
+        for work in works:
+            work["authors"] = deserialize_report(work["authors"]) or []
 
     return {
         "results": works,

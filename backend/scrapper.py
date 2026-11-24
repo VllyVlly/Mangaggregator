@@ -9,6 +9,20 @@ from dotenv import load_dotenv
 from bs4 import BeautifulSoup
 from google import genai
 from google.genai import types
+from backend.database import (
+    add_status,
+    add_types,
+    add_work,
+    add_work_genres,
+    get_or_create_domain,
+    get_or_create_source,
+    get_source_by_url,
+    get_work_by_id,
+    get_work_by_title_and_authors,
+    init_database,
+    update_work,
+)
+from backend.reputation import check_url_reputation
 from backend.security import (
     validate_url, 
     normalize_url,
@@ -547,9 +561,11 @@ def extract_work_metadata(html):
 
     
 def discover_work(search_title):
+    init_database()
     search_results = search_web(search_title, MAX_RESULTS)
 
     candidates = rank_results(search_results, search_title)
+    discovered = []
 
     for candidate in candidates:
         url = candidate["url"]
@@ -563,9 +579,83 @@ def discover_work(search_title):
         if metadata is None:
             continue
 
-    # TODO aggregate the manga details, add entries for each url and their security report
-    
-    
+        reputation = check_url_reputation(url)
+        source = get_source_by_url(url)
+
+        if source is not None:
+            work_id = source["work_id"]
+            work = get_work_by_id(work_id)
+            stored_authors = work["authors"]
+            same_authors = {
+                author.strip().casefold() for author in stored_authors
+            } == {
+                author.strip().casefold() for author in metadata["authors"]
+            }
+
+            if not same_authors:
+                print(f"Author conflict for existing source: {url}")
+                discovered.append({
+                    "work_id": work_id,
+                    "source_url": url,
+                    "metadata": metadata,
+                    "reputation": reputation,
+                    "error": "Source URL is already linked to a work with different authors",
+                })
+                continue
+
+        else:
+            work = get_work_by_title_and_authors(
+                metadata["title"], metadata["authors"]
+            )
+            work_id = work["work_id"] if work is not None else None
+
+        status_id = None
+        if metadata["status"] or work_id is None:
+            status_name = (metadata["status"] or "Unknown").strip().title()
+            status_id = add_status(status_name)
+        type_id = (
+            add_types(metadata["type"].strip().title())
+            if metadata["type"]
+            else None
+        )
+
+        if work_id is None:
+            work_id = add_work(
+                metadata["title"].strip(),
+                metadata["description"],
+                metadata["release_year"],
+                metadata["total_chapters"],
+                status_id,
+                type_id,
+                metadata["authors"],
+            )
+        else:
+            update_work(
+                work_id,
+                description=metadata["description"],
+                release_year=metadata["release_year"],
+                type_id=type_id,
+                status_id=status_id if metadata["status"] else None,
+                total_chapters=metadata["total_chapters"],
+                authors=metadata["authors"],
+            )
+
+        domain = urlsplit(url)
+        domain_id = get_or_create_domain(
+            domain.hostname,
+            f"{domain.scheme}://{domain.netloc}",
+        )["domain_id"]
+        get_or_create_source(work_id, domain_id, url)
+        add_work_genres(work_id, metadata["genres"])
+
+        discovered.append({
+            "work_id": work_id,
+            "source_url": url,
+            "metadata": metadata,
+            "reputation": reputation,
+        })
+
+    return discovered
 
 
 
