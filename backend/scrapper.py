@@ -174,7 +174,10 @@ def init_curl(url, ip):
     pinned_ip = f"[{ip}]" if ":" in ip else ip
     curl.setopt(pycurl.RESOLVE,
                 [f"{hostname}:{port}:{pinned_ip}"])
-    curl.setopt(pycurl.PROXY, "")
+    curl.setopt(
+        pycurl.CONNECT_TO,
+        [f"{hostname}:{port}:{pinned_ip}:{port}"],
+    )
 
     # HTTPS security
     curl.setopt(pycurl.SSL_VERIFYPEER, 1)
@@ -562,27 +565,40 @@ def extract_work_metadata(html):
     
 def discover_work(search_title):
     init_database()
+    print("Discovery: starting web search")
     search_results = search_web(search_title, MAX_RESULTS)
+    print(f"Discovery: web search returned {len(search_results)} results")
 
     candidates = rank_results(search_results, search_title)
+    print(f"Discovery: ranking kept {len(candidates)} candidates")
     discovered = []
 
-    for candidate in candidates:
+    for index, candidate in enumerate(candidates, start=1):
         url = candidate["url"]
+        print(f"Discovery: candidate {index}/{len(candidates)} fetching page")
         html = parse(url)
 
         if html is None:
+            print(f"Discovery: candidate {index} rejected during fetch or parsing")
             continue
 
+        print(f"Discovery: candidate {index} fetched; extracting metadata")
         metadata = extract_work_metadata(html)
 
         if metadata is None:
+            print(f"Discovery: candidate {index} rejected by metadata extraction or validation")
             continue
 
+        print(f"Discovery: candidate {index} metadata passed validation")
         reputation = check_url_reputation(url)
+        print(
+            f"Discovery: candidate {index} reputation status is "
+            f"{reputation['status']} (job {reputation['job_id']})"
+        )
         source = get_source_by_url(url)
 
         if source is not None:
+            print(f"Discovery: candidate {index} source URL already exists")
             work_id = source["work_id"]
             work = get_work_by_id(work_id)
             stored_authors = work["authors"]
@@ -593,7 +609,7 @@ def discover_work(search_title):
             }
 
             if not same_authors:
-                print(f"Author conflict for existing source: {url}")
+                print(f"Discovery: candidate {index} skipped due to author conflict")
                 discovered.append({
                     "work_id": work_id,
                     "source_url": url,
@@ -608,6 +624,10 @@ def discover_work(search_title):
                 metadata["title"], metadata["authors"]
             )
             work_id = work["work_id"] if work is not None else None
+            print(
+                f"Discovery: candidate {index} "
+                f"{'matched an existing work' if work_id is not None else 'will create a new work'}"
+            )
 
         status_id = None
         if metadata["status"] or work_id is None:
@@ -647,6 +667,7 @@ def discover_work(search_title):
         )["domain_id"]
         get_or_create_source(work_id, domain_id, url)
         add_work_genres(work_id, metadata["genres"])
+        print(f"Discovery: candidate {index} saved as work {work_id}")
 
         discovered.append({
             "work_id": work_id,
@@ -655,6 +676,7 @@ def discover_work(search_title):
             "reputation": reputation,
         })
 
+    print(f"Discovery: finished with {len(discovered)} results")
     return discovered
 
 
