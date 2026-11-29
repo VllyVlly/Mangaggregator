@@ -1,6 +1,7 @@
 import requests
 import json
 import os
+import re
 import time
 import pycurl
 
@@ -17,6 +18,7 @@ from backend.database import (
     get_or_create_domain,
     get_or_create_source,
     get_source_by_url,
+    get_all_types,
     get_work_by_id,
     get_work_by_title_and_authors,
     init_database,
@@ -34,9 +36,9 @@ load_dotenv()
 client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
 
 # Globals
-MAX_RESULTS = 15
+MAX_RESULTS = 50
 MAX_DURATION = 30
-TOP_N = 5
+TOP_N = 15
 CURRENT_YEAR = 2026
 MAX_RESPONSE_SIZE = 5 * 1024 * 1024
 
@@ -44,20 +46,48 @@ ALLOWED_CONTENT_TYPES = ["text/html", "application/xhtml+xml"]
 
 
 def search_web(query, max_results=MAX_RESULTS):
-    with DDGS(timeout=20) as ddgs:
-        results = ddgs.text(
-            query,
-            max_results=max_results
-        )
+    search_queries = [query]
+    search_queries.extend(
+        f"{query} {work_type}"
+        for work_type in get_all_types()
+    )
 
-    return [
-        {
-            "title": item.get("title"),
-            "url": item.get("href"),
-            "description": item.get("body")
-        }
-        for item in results
-    ]
+    search_results = []
+    seen_urls = set()
+    search_errors = []
+
+    with DDGS(timeout=20) as ddgs:
+        for search_query in search_queries:
+            try:
+                results = ddgs.text(
+                    search_query,
+                    max_results=max_results
+                )
+            except Exception as error:
+                print(f"Search failed for '{search_query}': {error}")
+                search_errors.append(error)
+                continue
+
+            for item in results:
+                url = item.get("href")
+                if not validate_url(url):
+                    continue
+
+                normalized_url = normalize_url(url)
+                if normalized_url in seen_urls:
+                    continue
+
+                seen_urls.add(normalized_url)
+                search_results.append({
+                    "title": item.get("title"),
+                    "url": normalized_url,
+                    "description": item.get("body")
+                })
+
+    if not search_results and search_errors:
+        raise search_errors[0]
+
+    return search_results
 
 
 def score_result(result, search_title):
@@ -344,43 +374,120 @@ def parse_json_ld(data, metadata):
     return metadata
 
 
+def normalize_meta_value(field, content):
+    value = content.strip()
+
+    if field in ("authors", "genres"):
+        separators = r"[;|]" if field == "authors" else r"[,;|]"
+        return [
+            part.strip()
+            for part in re.split(separators, value)
+            if part.strip()
+        ]
+
+    if field == "release_year":
+        match = re.fullmatch(
+            r"((?:19|20)\d{2})(?:[-/]\d{1,2}(?:[-/]\d{1,2})?)?",
+            value
+        )
+        return int(match.group(1)) if match else None
+
+    if field == "total_chapters":
+        match = re.fullmatch(r"(\d[\d,]*)\s*(?:chapters?)?", value, re.I)
+        return int(match.group(1).replace(",", "")) if match else None
+
+    if field == "status":
+        status = value.casefold()
+        status_aliases = {
+            "ongoing": "Ongoing",
+            "on-going": "Ongoing",
+            "publishing": "Ongoing",
+            "completed": "Completed",
+            "complete": "Completed",
+            "finished": "Completed",
+            "hiatus": "Hiatus",
+            "on hiatus": "Hiatus",
+            "cancelled": "Cancelled",
+            "canceled": "Cancelled",
+        }
+        return status_aliases.get(status, value)
+
+    if field == "type":
+        work_type = value.casefold()
+        type_aliases = {
+            "manga": "Manga",
+            "japanese manga": "Manga",
+            "manhwa": "Manhwa",
+            "korean manhwa": "Manhwa",
+            "manhua": "Manhua",
+            "chinese manhua": "Manhua",
+        }
+        return type_aliases.get(work_type, value)
+
+    return value
+
+
 def extract_metadata(html):
     META_FIELD_RULES = {
         "title": [["og", "title"], ["twitter", "title"], ["title"]],
         "description": [["og", "description"], ["description"], ["summary"]],
         "image": [["og", "image"], ["twitter", "image"]],
-        "url": [["og", "url"]]
+        "authors": [["author"]],
+        "genres": [["genre"], ["article", "tag"], ["book", "tag"]],
+        "release_year": [["release", "year"], ["release", "date"], ["publication", "date"]],
+        "total_chapters": [["total", "chapter"], ["chapter", "count"], ["number", "chapter"]],
+        "status": [["status"]],
+        "type": [["work", "type"], ["comic", "type"]],
     }
     soup = BeautifulSoup(html, "html.parser")
 
     metadata = init_metadata()
     extracted = extract_json_ld(soup)
     metadata = parse_json_ld(extracted, metadata)
+    meta_values = {}
 
     for tag in soup.find_all("meta"):
         name = tag.get("name", "").lower()
         prop = tag.get("property", "").lower()
+        itemprop = tag.get("itemprop", "").lower()
         content = tag.get("content")
 
         if not content:
             continue
 
-        keys = [name, prop]
+        keys = [name, prop, itemprop]
 
         for key in keys:
             for field, groups in META_FIELD_RULES.items():
-
-                if metadata[field]:
-                    continue
-
                 matched = any(
                     all(keyword in key for keyword in group)
                     for group in groups
                 )
 
                 if matched:
-                    metadata[field] = content.strip()
+                    value = normalize_meta_value(field, content)
+                    if value is not None:
+                        if field in ("authors", "genres"):
+                            meta_values.setdefault(field, []).extend(value)
+                        else:
+                            meta_values.setdefault(field, value)
                     break
+
+    for field, value in meta_values.items():
+        if metadata[field]:
+            continue
+
+        if field in ("authors", "genres"):
+            unique_values = []
+            seen_values = set()
+            for item in value:
+                normalized_item = item.casefold()
+                if normalized_item not in seen_values:
+                    seen_values.add(normalized_item)
+                    unique_values.append(item)
+            metadata[field] = unique_values
+        else:
+            metadata[field] = value
 
     return metadata
 
@@ -401,7 +508,7 @@ def extract_metadata_llm(html):
     - title: string or null
     - description: string or null
     - image: string or null
-    - url: string or null
+    - url: None
     - genres: list of strings
     - authors: list of strings
     - release_year: integer or null
@@ -423,7 +530,7 @@ def extract_metadata_llm(html):
     """
 
     response = client.models.generate_content(
-        model="gemini-2.5-flash-lite",
+        model="gemini-3.5-flash-lite",
         contents=prompt,
         config=types.GenerateContentConfig(
             response_mime_type="application/json",
@@ -537,8 +644,9 @@ def validate_metadata(metadata):
     }
 
 
-def extract_work_metadata(html):
+def extract_work_metadata(html, source_url):
     metadata = extract_metadata(html)
+    metadata["url"] = source_url
 
     # Check if need to run through LLM
     if not is_metadata_complete(metadata=metadata):
@@ -583,7 +691,7 @@ def discover_work(search_title):
             continue
 
         print(f"Discovery: candidate {index} fetched; extracting metadata")
-        metadata = extract_work_metadata(html)
+        metadata = extract_work_metadata(html, source_url=url)
 
         if metadata is None:
             print(f"Discovery: candidate {index} rejected by metadata extraction or validation")

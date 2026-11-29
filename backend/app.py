@@ -15,6 +15,7 @@ from backend.database import (
 
 
 app = Flask(__name__)
+init_database()
 
 
 @app.route("/api/discovery-jobs", methods=["POST"])

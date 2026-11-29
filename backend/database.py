@@ -41,6 +41,15 @@ def init_database():
             )
         """)
 
+        connection.executemany(
+            """
+            INSERT INTO types (name)
+            VALUES (?)
+            ON CONFLICT(name) DO NOTHING
+            """,
+            [("Manga",), ("Manhwa",), ("Manhua",)]
+        )
+
         connection.execute("""
             CREATE TABLE IF NOT EXISTS statuses (
                 status_id INTEGER PRIMARY KEY,
