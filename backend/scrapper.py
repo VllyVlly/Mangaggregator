@@ -492,7 +492,7 @@ def extract_metadata(html):
     return metadata
 
 
-def extract_metadata_llm(html):
+def metadata_extraction_prompt(html):
     soup = BeautifulSoup(html, "html.parser")
 
     for tag in soup(["script", "style", "nav", "footer"]):
@@ -529,18 +529,10 @@ def extract_metadata_llm(html):
     {text}
     """
 
-    response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            temperature=0
-        )
-    )
+    return prompt
 
-    llm_metadata = json.loads(response.text)
 
-    # Enforce standardized structure
+def standardize_llm_metadata(llm_metadata):
     metadata = init_metadata()
 
     for field in metadata:
@@ -562,6 +554,45 @@ def extract_metadata_llm(html):
             metadata[field] = value.strip()
 
     return metadata
+
+
+def extract_metadata_llm(html):
+    prompt = metadata_extraction_prompt(html)
+
+    response = client.models.generate_content(
+        model="gemini-3.5-flash-lite",
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            temperature=0
+        )
+    )
+
+    return standardize_llm_metadata(json.loads(response.text))
+
+
+def extract_metadata_qwen(html):
+    prompt = metadata_extraction_prompt(html)
+
+    response = requests.post(
+        "http://localhost:11434/api/chat",
+        json={
+            "model": "qwen3.5:2b",
+            "messages": [{"role": "user", "content": prompt}],
+            "format": "json",
+            "stream": False,
+            "options": {"temperature": 0},
+        },
+        timeout=180,
+    )
+    response.raise_for_status()
+
+    response_data = response.json()
+    content = response_data.get("message", {}).get("content")
+    if not isinstance(content, str):
+        raise ValueError("Ollama returned no metadata content")
+
+    return standardize_llm_metadata(json.loads(content))
 
 
 def is_metadata_complete(metadata):
